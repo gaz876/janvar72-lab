@@ -22,7 +22,23 @@ jobs:
           try {
             $encrypted = Join-Path $root 'input.enc'
             $outerZip = Join-Path $root 'input-wrapper.zip'
-            Invoke-WebRequest -Uri 'https://github.com/gaz876/janvar72-lab/releases/download/ctp-input-v1/ctp-input-v1.zip' -OutFile $outerZip
+            $expectedHash = '5917e91a36257d11aafb4b877578f9ac18bb6a94d9b4caa597a73ba636034ecc'
+            $releases = @(Invoke-RestMethod -Uri 'https://api.github.com/repos/gaz876/janvar72-lab/releases?per_page=100' -Headers @{'User-Agent'='janvar72-lab';'Accept'='application/vnd.github+json'})
+            Write-Host "Published releases: $($releases.Count)"
+            $found = $false
+            foreach ($release in $releases) {
+              Write-Host "Release tag: $($release.tag_name); assets: $(@($release.assets).Count)"
+              foreach ($asset in @($release.assets)) {
+                Write-Host "Asset: $($asset.name); bytes: $($asset.size)"
+                if ($asset.size -ne 2345773) { continue }
+                if ($asset.browser_download_url -notlike 'https://github.com/gaz876/janvar72-lab/releases/download/*') { continue }
+                Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $outerZip
+                if ((Get-FileHash $outerZip -Algorithm SHA256).Hash -eq $expectedHash) { $found = $true; break }
+              }
+              if ($found) { break }
+            }
+            if (!$found) { throw 'Matching encrypted ZIP not found in published Release assets. Attach ctp-input-v1.zip as a Release asset and publish the Release.' }
+            Write-Host 'PASS: encrypted Release asset located and verified'
             if ((Get-FileHash $outerZip -Algorithm SHA256).Hash -ne '5917e91a36257d11aafb4b877578f9ac18bb6a94d9b4caa597a73ba636034ecc') { throw 'ZIP wrapper SHA256 mismatch' }
             Expand-Archive -LiteralPath $outerZip -DestinationPath $root
             $encrypted = Join-Path $root 'ctp-input-v1.enc'
