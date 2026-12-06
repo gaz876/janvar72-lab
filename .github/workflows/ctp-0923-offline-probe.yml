@@ -1,0 +1,98 @@
+name: CTP candidate offline Wine smoke probe
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/ctp-0923-offline-probe.yml']
+  workflow_dispatch:
+permissions: {}
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - name: Fetch and verify public candidate (no checkout or secrets)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/ctp-smoke-build"
+          cd "$RUNNER_TEMP/ctp-smoke-build"
+          curl --fail --location --silent --show-error --max-time 120 'https://github.com/gaz876/janvar72-lab/releases/download/ctp-0923/CTP-3_21_FULL_0923.zip' -o candidate.zip
+          echo '8d7a14c7f421d76c683ebf2f5787c16d9f5dbdc154dec30e0ff78f4f103c865e  candidate.zip' | sha256sum -c
+          chmod 0444 candidate.zip
+      - name: Build Wine environment without candidate or secrets
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/ctp-smoke-build"
+          mkdir build
+          cat > build/Dockerfile <<'EOF'
+          FROM ubuntu:24.04
+          ENV DEBIAN_FRONTEND=noninteractive
+          RUN dpkg --add-architecture i386 && apt-get update && apt-get install -y --no-install-recommends wine wine32:i386 wine64 xvfb xauth xdotool python3 fonts-liberation ca-certificates && rm -rf /var/lib/apt/lists/*
+          RUN useradd -u 10001 -m probe
+          USER 10001:10001
+          ENV HOME=/home/probe WINEPREFIX=/home/probe/wine WINEARCH=win32 WINEDEBUG=-all
+          COPY probe.py /opt/probe.py
+          ENTRYPOINT ["python3","/opt/probe.py"]
+          EOF
+          cat > build/probe.py <<'PY'
+          import hashlib, os, pathlib, re, stat, subprocess, time, zipfile
+          root=pathlib.Path('/home/probe/input')
+          root.mkdir()
+          with zipfile.ZipFile('/input.zip') as z:
+              members=z.infolist()
+              assert len(members)<1000 and sum(i.file_size for i in members)<100_000_000
+              for i in members:
+                  name=i.filename.replace('\\','/')
+                  p=pathlib.PurePosixPath(name)
+                  assert not p.is_absolute() and '..' not in p.parts and not re.match(r'^[A-Za-z]:',name)
+                  assert not stat.S_ISLNK(i.external_attr>>16)
+                  dest=root.joinpath(*p.parts)
+                  if i.is_dir():
+                      dest.mkdir(parents=True,exist_ok=True)
+                      continue
+                  # Do not import license keys or run auxiliary tools.
+                  if p.suffix.lower()=='.key': continue
+                  dest.parent.mkdir(parents=True,exist_ok=True)
+                  with dest.open('wb') as f: f.write(z.read(i))
+          matches=[p for p in root.rglob('*') if p.is_file() and p.name.lower()=='ctp.exe']
+          assert len(matches)==1
+          exe=matches[0]
+          assert hashlib.sha256(exe.read_bytes()).hexdigest()=='8ecb0344513b1f696e7f6f8d75e7a5ea3bb4e5ddae5e3a898a7e7920ed7b6b59'
+          print('Pinned EXE verified; no license keys imported; no original project inputs.',flush=True)
+          env=dict(os.environ,DISPLAY=':99',WINEDLLOVERRIDES='mscoree,mshtml=')
+          xvfb=subprocess.Popen(['Xvfb',':99','-screen','0','1024x768x24','-nolisten','tcp'],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+          def query(args):
+              try:
+                  return subprocess.check_output(args,env=env,stderr=subprocess.DEVNULL,timeout=4).decode('utf-8','replace')
+              except (subprocess.SubprocessError,OSError): return ''
+          try:
+              subprocess.run(['wineboot','-u'],env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=70,check=False)
+              p=subprocess.Popen(['wine',str(exe)],cwd=exe.parent,env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+              observed=set()
+              for i in range(25):
+                  time.sleep(2)
+                  for wid in query(['xdotool','search','--onlyvisible','--name','.']).splitlines()[:30]:
+                      if not wid.isdigit(): continue
+                      title=query(['xdotool','getwindowname',wid]).strip()
+                      if title: observed.add(title[:512])
+                  if p.poll() is not None and i>3: break
+              print('Visible window titles count:',len(observed),flush=True)
+              for t in sorted(observed):
+                  # Escape control characters, truncate, prevent workflow commands.
+                  print('Window title:',ascii(t)[:350],flush=True)
+              print('0923 title marker:',any('0923' in t for t in observed),flush=True)
+              print('0738 title marker:',any('0738' in t for t in observed),flush=True)
+              print('CTP title marker:',any('chiptuning' in t.lower() for t in observed),flush=True)
+              print('Process exit code:',p.poll(),flush=True)
+              print('Smoke observation only; map compatibility not tested.',flush=True)
+          finally:
+              subprocess.run(['wineserver','-k'],env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=10,check=False)
+              xvfb.terminate()
+          PY
+          docker build --tag ctp-offline-probe:local build
+      - name: Run offline restricted smoke probe
+        shell: bash
+        run: |
+          set -euo pipefail
+          timeout 160s docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges --pids-limit 180 --memory 2g --cpus 2 --user 10001:10001 --tmpfs /tmp:rw,nosuid,nodev,size=128m,mode=1777 --tmpfs /home/probe:rw,nosuid,nodev,size=1g,uid=10001,gid=10001,mode=0700 --mount "type=bind,source=$RUNNER_TEMP/ctp-smoke-build/candidate.zip,target=/input.zip,readonly" ctp-offline-probe:local
