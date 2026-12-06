@@ -92,6 +92,30 @@ jobs:
             [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
             [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
             [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetClassName(IntPtr h, StringBuilder s, int n);
+            [DllImport("user32.dll")] public static extern IntPtr GetMenu(IntPtr h);
+            [DllImport("user32.dll")] public static extern int GetMenuItemCount(IntPtr h);
+            [DllImport("user32.dll")] public static extern IntPtr GetSubMenu(IntPtr h, int pos);
+            [DllImport("user32.dll")] public static extern uint GetMenuItemID(IntPtr h, int pos);
+            [DllImport("user32.dll",CharSet=CharSet.Unicode)] public static extern int GetMenuString(IntPtr h,uint item,StringBuilder s,int n,uint flags);
+            [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h,uint msg,IntPtr w,IntPtr l);
+            [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+            [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+            [DllImport("user32.dll")] public static extern IntPtr GetDlgItem(IntPtr h,int id);
+            public static string[] MenuItems(IntPtr h) {
+              var list = new System.Collections.Generic.List<string>();
+              ReadMenu(GetMenu(h), "", list);
+              return list.ToArray();
+            }
+            static void ReadMenu(IntPtr m,string prefix,System.Collections.Generic.List<string> list) {
+              if(m==IntPtr.Zero) return;
+              for(int i=0;i<GetMenuItemCount(m);i++) {
+                var s=new StringBuilder(512); GetMenuString(m,(uint)i,s,s.Capacity,0x400);
+                var label=prefix+s.ToString();
+                var sub=GetSubMenu(m,i);
+                if(sub!=IntPtr.Zero) ReadMenu(sub,label+"/",list);
+                else {uint id=GetMenuItemID(m,i); if(id!=0 && id!=0xffffffff) list.Add(id+"|"+label);}
+              }
+            }
             public static string[] Inspect(uint pid) {
               var list = new System.Collections.Generic.List<string>();
               EnumWindows((h, unused) => {
@@ -120,7 +144,81 @@ jobs:
                 Write-Host "  Control: $($child.Current.ControlType.ProgrammaticName); class=$($child.Current.ClassName); name=$($child.Current.Name)"
               }
             }
-            Write-Host 'PASS: visible-window inspection completed; firmware opening not tested'
+            Write-Host 'PASS: visible-window inspection completed'
+            Add-Type -AssemblyName System.Windows.Forms
+            $targets = @('I205DO54_E-2mmksim.bin','j7esa_v0.4.9_ram.bin')
+            foreach ($target in $targets) {
+              $bin = @(Get-ChildItem -LiteralPath (Join-Path $root 'inputs') -Filter $target -File -Recurse)
+              if ($bin.Count -ne 1) { throw "Expected one input: $target" }
+              $hashBefore = (Get-FileHash -LiteralPath $bin[0].FullName).Hash
+              $bin[0].IsReadOnly = $true
+              Write-Host "=== Opening $target (read only) ==="
+              $main = @([CtpWindowProbe]::Inspect([uint32]$p.Id) | Where-Object { $_ -match 'visible=True class=TMForm ' })
+              if ($main.Count -ne 1) { throw 'Expected one visible main CTP window' }
+              $null = $main[0] -match 'HWND=(\d+)'
+              $hwnd = [IntPtr][long]$Matches[1]
+              $menus = @([CtpWindowProbe]::MenuItems($hwnd))
+              $menus | ForEach-Object { Write-Host "Menu: $_" }
+              $open = @($menus | Where-Object { (($_ -split '\|',2)[1] -replace '&','') -match '/(?:Открыть(?: файл| прошивку)?|Open(?: file)?)(?:\.{3}|…)?(?:\t.*)?
+          } finally {
+            if ($p -and !$p.HasExited) { Stop-Process -Id $p.Id -Force }
+            if ($rule) { Remove-NetFirewallRule -DisplayName $rule -ErrorAction SilentlyContinue }
+            Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
+          }
+ })
+              if ($open.Count -eq 1) {
+                $id = [int](($open[0] -split '\|',2)[0])
+                if(![CtpWindowProbe]::PostMessage($hwnd,0x111,[IntPtr]$id,[IntPtr]::Zero)) { throw 'Could not invoke Open menu' }
+              } else {
+                $null = [CtpWindowProbe]::SetForegroundWindow($hwnd)
+                Start-Sleep -Milliseconds 300
+                if ([CtpWindowProbe]::GetForegroundWindow() -ne $hwnd) { throw 'Cannot focus CTP main window' }
+                [System.Windows.Forms.SendKeys]::SendWait('^o')
+              }
+              $dialog = $null
+              for($i=0;$i -lt 30;$i++) {
+                Start-Sleep -Milliseconds 300
+                $dialogs = @([CtpWindowProbe]::Inspect([uint32]$p.Id) | Where-Object { $_ -match 'visible=True class=#32770 ' })
+                if($dialogs.Count -eq 1) { $dialog=$dialogs[0]; break }
+              }
+              if (!$dialog) { [CtpWindowProbe]::Inspect([uint32]$p.Id) | ForEach-Object { Write-Host $_ }; throw 'Standard file-open dialog not found' }
+              Write-Host "Open dialog: $dialog"
+              $null = $dialog -match 'HWND=(\d+)'
+              $dh = [IntPtr][long]$Matches[1]
+              $da = [System.Windows.Automation.AutomationElement]::FromHandle($dh)
+              $edits = $da.FindAll([System.Windows.Automation.TreeScope]::Descendants,[System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::ControlTypeProperty,[System.Windows.Automation.ControlType]::Edit))
+              $edit = $null
+              foreach($e in $edits) {
+                Write-Host "Dialog edit id=$($e.Current.AutomationId); name=$($e.Current.Name)"
+                if ($e.Current.AutomationId -eq '1148' -or $e.Current.Name -match 'File name|Имя файла') { $edit=$e; break }
+              }
+              if(!$edit -and $edits.Count -eq 1) { $edit=$edits[0] }
+              if(!$edit) { throw 'Cannot identify file name field' }
+              $vp = $edit.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
+              $vp.SetValue($bin[0].FullName)
+              if($vp.Current.Value -ne $bin[0].FullName) { throw 'File name field verification failed' }
+              if(![CtpWindowProbe]::PostMessage($dh,0x111,[IntPtr]1,[IntPtr]::Zero)) { throw 'Cannot submit file-open dialog' }
+              Start-Sleep -Seconds 3
+              $after = @([CtpWindowProbe]::Inspect([uint32]$p.Id))
+              $after | ForEach-Object { Write-Host "After open: $_" }
+              if((Get-FileHash -LiteralPath $bin[0].FullName).Hash -ne $hashBefore) { throw 'Input firmware hash changed' }
+              if($after -match 'visible=True class=#32770 ') { throw 'A dialog remains after file-open request; inspect log before continuing' }
+              $desktop = [System.Windows.Automation.AutomationElement]::RootElement
+              $top = $desktop.FindAll([System.Windows.Automation.TreeScope]::Children,$condition)
+              foreach($w in $top) {
+                $nodes = $w.FindAll([System.Windows.Automation.TreeScope]::Descendants,[System.Windows.Automation.Condition]::TrueCondition)
+                $limit = [Math]::Min(60,$nodes.Count)
+                for($i=0;$i -lt $limit;$i++) {
+                  $n=$nodes[$i]
+                  Write-Host "UI: $($n.Current.ControlType.ProgrammaticName); class=$($n.Current.ClassName); name=$($n.Current.Name)"
+                }
+              }
+              if(!($after -match [regex]::Escape([IO.Path]::GetFileNameWithoutExtension($target)))) {
+                throw 'File-open request sent, but target file name is not confirmed in window titles; inspect UI log'
+              }
+              Write-Host "PASS: target file confirmed in window title; original hash unchanged: $target"
+            }
+            Write-Host 'PASS: both input firmware files opened; calibration extraction not tested'
           } finally {
             if ($p -and !$p.HasExited) { Stop-Process -Id $p.Id -Force }
             if ($rule) { Remove-NetFirewallRule -DisplayName $rule -ErrorAction SilentlyContinue }
