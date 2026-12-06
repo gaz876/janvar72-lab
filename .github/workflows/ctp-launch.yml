@@ -79,7 +79,48 @@ jobs:
             Write-Host "CTP PID: $($p.Id); HWND: $($p.MainWindowHandle)"
             Write-Host "UIA window class: $($a.Current.ClassName)"
             Write-Host "Window title: $($p.MainWindowTitle)"
-            Write-Host 'PASS: CTP process and GUI detected; firmware opening not tested'
+            Write-Host 'PASS: CTP process and GUI detected'
+            Start-Sleep -Seconds 3
+            Add-Type -TypeDefinition @'
+          using System;
+          using System.Text;
+          using System.Runtime.InteropServices;
+          public static class CtpWindowProbe {
+            public delegate bool EnumProc(IntPtr h, IntPtr p);
+            [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc f, IntPtr p);
+            [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+            [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+            [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
+            [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetClassName(IntPtr h, StringBuilder s, int n);
+            public static string[] Inspect(uint pid) {
+              var list = new System.Collections.Generic.List<string>();
+              EnumWindows((h, unused) => {
+                uint owner; GetWindowThreadProcessId(h, out owner);
+                if (owner == pid) {
+                  var title = new StringBuilder(512); var cls = new StringBuilder(256);
+                  GetWindowText(h,title,title.Capacity); GetClassName(h,cls,cls.Capacity);
+                  list.Add(string.Format("HWND={0} visible={1} class={2} title={3}",h.ToInt64(),IsWindowVisible(h),cls,title));
+                }
+                return true;
+              },IntPtr.Zero);
+              return list.ToArray();
+            }
+          }
+          '@
+            $windows = @([CtpWindowProbe]::Inspect([uint32]$p.Id))
+            $windows | ForEach-Object { Write-Host $_ }
+            if (!($windows -match 'visible=True')) { throw 'CTP process is running but no visible top-level window was found' }
+            $desktop = [System.Windows.Automation.AutomationElement]::RootElement
+            $condition = [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::ProcessIdProperty,[int]$p.Id)
+            $elements = $desktop.FindAll([System.Windows.Automation.TreeScope]::Children,$condition)
+            foreach ($w in $elements) {
+              Write-Host "Top-level UIA: $($w.Current.ClassName); name=$($w.Current.Name); offscreen=$($w.Current.IsOffscreen)"
+              $children = $w.FindAll([System.Windows.Automation.TreeScope]::Children,[System.Windows.Automation.Condition]::TrueCondition)
+              foreach ($child in $children) {
+                Write-Host "  Control: $($child.Current.ControlType.ProgrammaticName); class=$($child.Current.ClassName); name=$($child.Current.Name)"
+              }
+            }
+            Write-Host 'PASS: visible-window inspection completed; firmware opening not tested'
           } finally {
             if ($p -and !$p.HasExited) { Stop-Process -Id $p.Id -Force }
             if ($rule) { Remove-NetFirewallRule -DisplayName $rule -ErrorAction SilentlyContinue }
