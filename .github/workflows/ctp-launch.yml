@@ -151,7 +151,7 @@ jobs:
             }
             Write-Host 'PASS: visible-window inspection completed'
             Add-Type -AssemblyName System.Windows.Forms
-            $targets = @('I205DO54_E-2mmksim.bin','j7esa_v0.4.9_ram.bin')
+            $targets = @('mmk-siemens.bin','j7esa_v0.4.9_ram.bin')
             foreach ($target in $targets) {
               $bin = @(Get-ChildItem -LiteralPath (Join-Path $root 'inputs') -Filter $target -File -Recurse)
               if ($bin.Count -ne 1) { throw "Expected one input: $target" }
