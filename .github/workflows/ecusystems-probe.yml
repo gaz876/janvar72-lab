@@ -9,7 +9,7 @@ permissions:
 jobs:
   probe:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 12
     steps:
       - name: Discover archived threads and verify page coverage
         shell: bash
@@ -59,9 +59,9 @@ jobs:
           print('INDEX topic links',len(topics),flush=True)
           for tid,title in sorted(topics.items()):
               print('TOPIC',tid,title,flush=True)
-          for tid,stamp in [(195,'20250123194747'),(63,'20241108043847')]:
+          for tid,stamp in [(323,None),(261,None),(356,None),(371,None),(469,None),(470,None),(365,None),(258,None),(185,None),(195,'20250123194747'),(63,'20241108043847')]:
               queue=deque([0]);seen=set();ok=set();missing=set();postids=set();counts=0
-              while queue and len(seen)<12:
+              while queue and len(seen)<30:
                   offset=queue.popleft()
                   if offset in seen:continue
                   seen.add(offset)
@@ -79,6 +79,20 @@ jobs:
                       for n in sorted(offsets-seen):queue.append(n)
                       title=re.search(r'<title[^>]*>(.*?)</title>',s,re.I|re.S)
                       print('PAGE',tid,offset,'posts',p.posts,'post_ids',sorted(p.postids),'offsets',sorted(offsets),'url',url,'title',title.group(1).strip()[:180] if title else '',flush=True)
+                      for href,label in p.links:
+                          q=query(href)
+                          if 'download/file.php' in href or re.search(r'\.(?:zip|rar|7z|j7|bin)
+                      pages=re.findall(r'(?:Страница|Page)\s+\d+\s+(?:из|of)\s+\d+',body,re.I)
+                      print('PAGE_COUNT_MARKERS',tid,offset,sorted(set(pages)),flush=True)
+                      keywords=['БЦН','ПЦН','ДАД','ДТВ','HSP','RAM','R-Tuner','CTP','0738','0923','sceptic']
+                      print('KEYWORD_HITS',tid,offset,{k:len(re.findall(re.escape(k),body,re.I)) for k in keywords},flush=True)
+                  except Exception as e:
+                      missing.add(offset);print('MISSING',tid,offset,type(e).__name__,str(e),flush=True)
+                  time.sleep(0.7)
+              print('COVERAGE',tid,'retrieved',sorted(ok),'missing',sorted(missing),'unvisited',sorted(set(queue)-seen),'post_containers',counts,'unique_post_ids',len(postids),flush=True)
+          PY
+,label,re.I):
+                              print('ATTACHMENT_LINK',tid,offset,'label',label[:160],'path',urllib.parse.urlsplit(href).path,'id',q.get('id',[]),flush=True)
                       body=' '.join(' '.join(p.text).split())
                       pages=re.findall(r'(?:Страница|Page)\s+\d+\s+(?:из|of)\s+\d+',body,re.I)
                       print('PAGE_COUNT_MARKERS',tid,offset,sorted(set(pages)),flush=True)
