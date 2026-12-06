@@ -1,0 +1,49 @@
+name: Windows GUI probe
+on:
+  push:
+    paths:
+      - '.github/workflows/windows-gui-probe.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  gui:
+    runs-on: windows-latest
+    timeout-minutes: 5
+    steps:
+      - name: Test 32-bit Windows GUI and automation
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Write-Host "OS: $([Environment]::OSVersion.VersionString)"
+          Write-Host "Interactive: $([Environment]::UserInteractive)"
+          Write-Host "Session: $((Get-Process -Id $PID).SessionId)"
+          $source = @'
+          using System;
+          using System.Windows.Forms;
+          public class Probe {
+            [STAThread] public static void Main() {
+              Application.Run(new Form { Text = "JANVAR72_GUI_PROBE", Width = 400, Height = 200 });
+            }
+          }
+          '@
+          $exe = Join-Path $env:RUNNER_TEMP 'gui-probe-x86.exe'
+          Add-Type -TypeDefinition $source -ReferencedAssemblies System.Windows.Forms,System.Drawing -OutputAssembly $exe -OutputType WindowsApplication -CompilerOptions '/platform:x86'
+          $p = Start-Process $exe -PassThru
+          try {
+            for ($i=0; $i -lt 20; $i++) {
+              Start-Sleep -Milliseconds 500
+              $p.Refresh()
+              if ($p.HasExited) { throw "Probe exited: $($p.ExitCode)" }
+              if ($p.MainWindowHandle -ne 0) { break }
+            }
+            Write-Host "Window: $($p.MainWindowTitle) HWND=$($p.MainWindowHandle)"
+            if ($p.MainWindowHandle -eq 0) { throw 'No GUI window detected' }
+            Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
+            $a = [System.Windows.Automation.AutomationElement]::FromHandle($p.MainWindowHandle)
+            Write-Host "UIAutomation name: $($a.Current.Name)"
+            if ($a.Current.Name -ne 'JANVAR72_GUI_PROBE') { throw 'UI Automation name mismatch' }
+            Write-Host 'PASS: x86 GUI and UI Automation'
+          } finally {
+            if (!$p.HasExited) { Stop-Process -Id $p.Id -Force }
+          }
