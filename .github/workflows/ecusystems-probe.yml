@@ -48,6 +48,55 @@ jobs:
                   if tag=='a' and self.anchor is not None:
                       self.links.append((self.anchor[0],' '.join(''.join(self.anchor[1]).split())))
                       self.anchor=None
+          class PostProbe(HTMLParser):
+              VOID={'area','base','br','col','embed','hr','img','input','link','meta','param','source','track','wbr'}
+              def __init__(self):
+                  super().__init__()
+                  self.stack=[];self.records=[]
+              def handle_starttag(self,tag,attrs):
+                  a=dict(attrs);classes=set(a.get('class','').split())
+                  parent=self.stack[-1] if self.stack else (None,None,False,False,False)
+                  rec=parent[1]
+                  if re.fullmatch(r'p[0-9]+',a.get('id','')) and tag=='div':
+                      rec={'id':a['id'],'body':[],'author':[]};self.records.append(rec)
+                  quote=parent[4] or tag=='blockquote' or 'quote' in classes
+                  body=parent[2] or ('content' in classes and rec is not None)
+                  author=parent[3] or ('author' in classes and rec is not None)
+                  if tag not in self.VOID:self.stack.append((tag,rec,body,author,quote))
+              def handle_endtag(self,tag):
+                  for i in range(len(self.stack)-1,-1,-1):
+                      if self.stack[i][0]==tag:
+                          del self.stack[i:];break
+              def handle_data(self,d):
+                  if not self.stack:return
+                  tag,rec,body,author,quote=self.stack[-1]
+                  if rec is None or quote:return
+                  if body:rec['body'].append(d)
+                  if author:rec['author'].append(d)
+          def review(html,tid,offset):
+              parser=PostProbe();parser.feed(html)
+              patterns={
+                  323:r'0738|0923|access violation|ошиб|совмест|карт|редактор|верси',
+                  195:r'0\.4\.9|HSP|RAM|CTP|ДАД|карт|прошив',
+                  261:r'HSP|протокол|скорост|пакет|команд|адаптер|обмен',
+                  356:r'БЦН|ПЦН|ДАД|ДТВ|наполнен|пуск|прогрев'
+              }
+              matches=0
+              for rec in parser.records:
+                  body=' '.join(' '.join(rec['body']).split())
+                  if not body:continue
+                  # Log a single short relevant excerpt per independent forum post,
+                  # never whole messages, attachment contents or user profile data.
+                  m=re.search(patterns[tid],body,re.I)
+                  if not m:continue
+                  words=body.split()
+                  start=len(body[:m.start()].split())
+                  left=max(0,min(start-5,len(words)-1))
+                  excerpt=' '.join(words[left:left+18])
+                  author='developer' if re.search(r'\bsceptic\b',' '.join(rec['author']),re.I) else 'participant'
+                  print('EVIDENCE',tid,offset,rec['id'],author,excerpt,flush=True)
+                  matches+=1
+              print('REVIEW',tid,offset,'parsed_posts',len(parser.records),'keyword_matches',matches,flush=True)
           def query(href):
               return urllib.parse.parse_qs(urllib.parse.urlsplit(href).query)
           def archive(original,stamp=None):
@@ -67,7 +116,7 @@ jobs:
               if len(rows)<2:raise ValueError('no archived capture in availability or exact CDX')
               ts,origin,status=rows[-1]
               return fetch('https://web.archive.org/web/'+ts+'id_/'+origin)
-          for tid,stamp in [(323,None),(195,'20250123194747'),(261,None),(356,None)]:
+          for tid,stamp in [(323,'20161103195444'),(195,'20250123194747')]:
               queue=deque([0]);seen=set();ok=set();missing=set();postids=set();counts=0
               while queue and len(seen)<10:
                   offset=queue.popleft()
@@ -79,6 +128,7 @@ jobs:
                       p=Probe();p.feed(s)
                       if not p.posts:raise ValueError('no forum post containers')
                       ok.add(offset);counts+=p.posts;postids.update(p.postids)
+                      review(s,tid,offset)
                       offsets=set()
                       for href,label in p.links:
                           q=query(href)
@@ -100,4 +150,5 @@ jobs:
                       missing.add(offset);print('MISSING',tid,offset,type(e).__name__,str(e),flush=True)
                   time.sleep(0.7)
               print('COVERAGE',tid,'retrieved',sorted(ok),'missing',sorted(missing),'unvisited',sorted(set(queue)-seen),'post_containers',counts,'unique_post_ids',len(postids),flush=True)
+          if not ok: raise SystemExit('Last priority topic unavailable; no complete success')
           PY
