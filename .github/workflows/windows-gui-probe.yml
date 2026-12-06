@@ -28,7 +28,12 @@ jobs:
           }
           '@
           $exe = Join-Path $env:RUNNER_TEMP 'gui-probe-x86.exe'
-          Add-Type -TypeDefinition $source -ReferencedAssemblies System.Windows.Forms,System.Drawing -OutputAssembly $exe -OutputType WindowsApplication -CompilerOptions '/platform:x86'
+          $src = Join-Path $env:RUNNER_TEMP 'gui-probe.cs'
+          Set-Content -Path $src -Value $source -Encoding UTF8
+          $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework\v4.0.30319\csc.exe'
+          if (!(Test-Path $csc)) { throw '32-bit .NET Framework compiler not found' }
+          & $csc /nologo /target:winexe /platform:x86 "/out:$exe" /reference:System.Windows.Forms.dll /reference:System.Drawing.dll $src
+          if ($LASTEXITCODE -ne 0) { throw "Compiler failed: $LASTEXITCODE" }
           $p = Start-Process $exe -PassThru
           try {
             for ($i=0; $i -lt 20; $i++) {
