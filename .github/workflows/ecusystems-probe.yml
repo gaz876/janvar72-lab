@@ -9,7 +9,7 @@ permissions:
 jobs:
   probe:
     runs-on: ubuntu-latest
-    timeout-minutes: 12
+    timeout-minutes: 10
     steps:
       - name: Discover archived threads and verify page coverage
         shell: bash
@@ -20,9 +20,18 @@ jobs:
           from collections import deque
           BASE='https://www.ecusystems.ru/forum/'
           def fetch(url):
-              req=urllib.request.Request(url,headers={'User-Agent':'Janvar72-lab public documentation access check/1.0'})
-              with urllib.request.urlopen(req,timeout=10) as r:
-                  return r.read(2000000).decode(r.headers.get_content_charset() or 'utf-8',errors='replace'),r.geturl()
+              for attempt in range(2):
+                  print('REQUEST',attempt+1,url,flush=True)
+                  try:
+                      req=urllib.request.Request(url,headers={'User-Agent':'Janvar72-lab public documentation access check/1.0'})
+                      with urllib.request.urlopen(req,timeout=20) as r:
+                          data=r.read(2000000).decode(r.headers.get_content_charset() or 'utf-8',errors='replace')
+                          print('RESPONSE',r.status,len(data),flush=True)
+                          return data,r.geturl()
+                  except Exception as e:
+                      print('REQUEST_FAILED',type(e).__name__,str(e),flush=True)
+                      if attempt==1 or getattr(e,'code',0) in (403,404,429): raise
+                      time.sleep(3)
           class Probe(HTMLParser):
               def __init__(self):
                   super().__init__()
@@ -44,24 +53,23 @@ jobs:
           def archive(original,stamp=None):
               if stamp:
                   return fetch('https://web.archive.org/web/'+stamp+'id_/'+original)
-              meta,_=fetch('https://archive.org/wayback/available?'+urllib.parse.urlencode({'url':original}))
+              lookup=original.split('://',1)[-1]
+              meta,_=fetch('https://archive.org/wayback/available?'+urllib.parse.urlencode({'url':lookup}))
               snap=json.loads(meta).get('archived_snapshots',{}).get('closest',{})
-              if not snap.get('available'): raise ValueError('no archived capture')
-              url=snap['url'].replace('http://web.archive.org/','https://web.archive.org/',1)
-              return fetch(url)
-          index,_=archive(BASE+'viewforum.php?f=14','20250206125952')
-          p=Probe();p.feed(index)
-          topics={}
-          for href,label in p.links:
-              q=query(href)
-              if 't' in q and q['t'][0].isdigit() and label and not label.isdigit():
-                  topics.setdefault(int(q['t'][0]),label[:180])
-          print('INDEX topic links',len(topics),flush=True)
-          for tid,title in sorted(topics.items()):
-              print('TOPIC',tid,title,flush=True)
-          for tid,stamp in [(323,None),(261,None),(356,None),(371,None),(469,None),(470,None),(365,None),(258,None),(185,None),(195,'20250123194747'),(63,'20241108043847')]:
+              if snap.get('available'):
+                  print('SNAPSHOT',snap.get('timestamp'),snap.get('status'),flush=True)
+                  url=snap['url'].replace('http://web.archive.org/','https://web.archive.org/',1)
+                  return fetch(url)
+              params={'url':lookup,'output':'json','fl':'timestamp,original,statuscode','filter':'statuscode:200','collapse':'timestamp:4','limit':20}
+              raw,_=fetch('https://web.archive.org/cdx/search/cdx?'+urllib.parse.urlencode(params))
+              rows=json.loads(raw)
+              print('CDX_CAPTURE_COUNT',max(0,len(rows)-1),flush=True)
+              if len(rows)<2:raise ValueError('no archived capture in availability or exact CDX')
+              ts,origin,status=rows[-1]
+              return fetch('https://web.archive.org/web/'+ts+'id_/'+origin)
+          for tid,stamp in [(323,None),(195,'20250123194747'),(261,None),(356,None)]:
               queue=deque([0]);seen=set();ok=set();missing=set();postids=set();counts=0
-              while queue and len(seen)<30:
+              while queue and len(seen)<10:
                   offset=queue.popleft()
                   if offset in seen:continue
                   seen.add(offset)
