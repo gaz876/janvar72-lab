@@ -41,4 +41,40 @@ jobs:
                   for s in ('0923','0738','3.21'):
                       print('literal',s,'ASCII',b.count(s.encode()),'UTF16LE',b.count(s.encode('utf-16le')))
                   print('matches expected size 505856:',len(b)==505856)
+                  import math, collections, datetime
+                  if valid:
+                      nsec=struct.unpack_from('<H',b,pe+6)[0]
+                      stamp=struct.unpack_from('<I',b,pe+8)[0]
+                      opt=struct.unpack_from('<H',b,pe+20)[0]
+                      print('PE timestamp (untrusted):',datetime.datetime.fromtimestamp(stamp,datetime.timezone.utc).isoformat())
+                      start=pe+24+opt
+                      end=0
+                      for j in range(min(nsec,96)):
+                          o=start+40*j
+                          if o+40>len(b): break
+                          name=b[o:o+8].rstrip(b'\0').decode('ascii','backslashreplace')
+                          sz,ptr=struct.unpack_from('<II',b,o+16)
+                          if ptr+sz>len(b): print('invalid section bounds'); continue
+                          raw=b[ptr:ptr+sz]; end=max(end,ptr+sz)
+                          c=collections.Counter(raw)
+                          h=-sum(v/len(raw)*math.log2(v/len(raw)) for v in c.values()) if raw else 0
+                          print('section',repr(name),'size',sz,'entropy',round(h,3))
+                      print('overlay bytes:',len(b)-end if end else 'unknown')
+                      for marker in ('UPX!','UPX0','UPX1','ASPack','ASProtect','PECompact','Themida','VMProtect','Armadillo','Enigma','Borland','Delphi','ChipTuningPRO','FileVersion','ProductVersion'):
+                          a=b.lower().count(marker.lower().encode()); w=b.lower().count(marker.lower().encode('utf-16le'))
+                          if a or w: print('marker',marker,a,w)
+                      for k in ('FileVersion','ProductVersion','ProductName','CompanyName'):
+                          p=b.find(k.encode('utf-16le'))
+                          if p>=0:
+                              s=b[p:p+256].decode('utf-16le','replace').split('\x00')
+                              print('resource string candidates',k,repr([v for v in s[1:] if v and v.isascii() and v.isprintable()][:3]))
+              from collections import Counter
+              print('archive extension counts:',dict(Counter(PurePosixPath(i.filename.replace('\\','/')).suffix.lower() for i in members if not i.is_dir())))
+              for i in members:
+                  name=i.filename.replace('\\','/').split('/')[-1]
+                  if re.search(r'j7es|0923|0738|^do\.j7$|readme|license',name,re.I):
+                      print('relevant entry:',repr(name),'bytes',i.file_size)
+                      if name.lower().endswith('.j7') and not i.flag_bits&1:
+                          with z.open(i) as s: print('map first five bytes:',s.read(5).hex())
+              print('CRC verification:', 'PASS' if z.testzip() is None else 'FAIL')
           PY
