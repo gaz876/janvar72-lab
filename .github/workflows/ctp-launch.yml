@@ -164,13 +164,7 @@ jobs:
               $hwnd = [IntPtr][long]$Matches[1]
               $menus = @([CtpWindowProbe]::MenuItems($hwnd))
               $menus | ForEach-Object { Write-Host "Menu: $_" }
-              $open = @($menus | Where-Object { (($_ -split '\|',2)[1] -replace '&','') -match '/(?:Открыть(?: файл| прошивку)?|Open(?: file)?)(?:\.{3}|…)?(?:\t.*)?
-          } finally {
-            if ($p -and !$p.HasExited) { Stop-Process -Id $p.Id -Force }
-            if ($rule) { Remove-NetFirewallRule -DisplayName $rule -ErrorAction SilentlyContinue }
-            Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
-          }
- })
+              $open = @($menus | Where-Object { (($_ -split '\|',2)[1] -replace '&','') -match '/(?:Открыть(?: файл| прошивку)?|Open(?: file)?)(?:\.{3}|…)?(?:\t.*)?$' })
               if ($open.Count -eq 1) {
                 $id = [int](($open[0] -split '\|',2)[0])
                 if(![CtpWindowProbe]::PostMessage($hwnd,0x111,[IntPtr]$id,[IntPtr]::Zero)) { throw 'Could not invoke Open menu' }
