@@ -9,61 +9,83 @@ permissions:
 jobs:
   probe:
     runs-on: ubuntu-latest
-    timeout-minutes: 4
+    timeout-minutes: 5
     steps:
-      - name: Check public forum and archive access
+      - name: Discover archived threads and verify page coverage
         shell: bash
         run: |
           python3 - <<'PY'
-          import urllib.request, urllib.error, urllib.parse, socket, re
+          import urllib.request, urllib.parse, json, time, re
           from html.parser import HTMLParser
+          from collections import deque
+          BASE='https://www.ecusystems.ru/forum/'
+          def fetch(url):
+              req=urllib.request.Request(url,headers={'User-Agent':'Janvar72-lab public documentation access check/1.0'})
+              with urllib.request.urlopen(req,timeout=10) as r:
+                  return r.read(2000000).decode(r.headers.get_content_charset() or 'utf-8',errors='replace'),r.geturl()
           class Probe(HTMLParser):
               def __init__(self):
                   super().__init__()
-                  self.links=[]
-                  self.posts=0
-                  self.forms=0
+                  self.links=[]; self.posts=0; self.postids=set(); self.text=[]; self.anchor=None
               def handle_starttag(self,tag,attrs):
                   a=dict(attrs)
-                  if tag=='a' and 'href' in a: self.links.append(a['href'])
                   if 'postbody' in a.get('class','').split(): self.posts+=1
-                  if tag=='form': self.forms+=1
-          base='http://www.ecusystems.ru/forum/viewtopic.php?f=14&t=195'
-          urls=[
-              'https://web.archive.org/web/20250123194747id_/'+base,
-              'https://web.archive.org/web/20250123194747/'+base,
-              'https://web.archive.org/cdx/search/cdx?'+urllib.parse.urlencode({'url':'www.ecusystems.ru/forum/viewtopic.php?*','filter':'original:.*[?&]t=195([&].*)?$','output':'json','fl':'timestamp,original,statuscode','collapse':'urlkey','limit':100}),
-              'https://archive.org/wayback/available?'+urllib.parse.urlencode({'url':'www.ecusystems.ru/forum/viewtopic.php?f=14&t=195&start=10'}),
-              'https://archive.org/wayback/available?'+urllib.parse.urlencode({'url':'www.ecusystems.ru/forum/viewtopic.php?f=14&t=195&start=20'}),
-              'https://archive.org/wayback/available?'+urllib.parse.urlencode({'url':'www.ecusystems.ru/forum/viewtopic.php?f=14&t=63'}),
-              'https://archive.org/wayback/available?'+urllib.parse.urlencode({'url':'www.ecusystems.ru/forum/viewforum.php?f=14'})
-          ]
-          for url in urls:
-              print('PROBE',url,flush=True)
-              try:
-                  request=urllib.request.Request(url,headers={'User-Agent':'Janvar72-lab public documentation access check/1.0'})
-                  with urllib.request.urlopen(request,timeout=12) as resp:
-                      raw=resp.read(1500000)
-                      s=raw.decode(resp.headers.get_content_charset() or 'utf-8',errors='replace')
-                      p=Probe()
-                      p.feed(s)
-                      print('FINAL_URL',resp.geturl(),'TITLE',re.sub(r'\s+',' ',re.search(r'<title[^>]*>(.*?)</title>',s,re.I|re.S).group(1))[:200] if re.search(r'<title[^>]*>(.*?)</title>',s,re.I|re.S) else '',flush=True)
+                  if re.fullmatch(r'p[0-9]+',a.get('id','')): self.postids.add(a['id'])
+                  if tag=='a' and 'href' in a: self.anchor=[a['href'],[]]
+              def handle_data(self,d):
+                  self.text.append(d)
+                  if self.anchor is not None: self.anchor[1].append(d)
+              def handle_endtag(self,tag):
+                  if tag=='a' and self.anchor is not None:
+                      self.links.append((self.anchor[0],' '.join(''.join(self.anchor[1]).split())))
+                      self.anchor=None
+          def query(href):
+              return urllib.parse.parse_qs(urllib.parse.urlsplit(href).query)
+          def archive(original,stamp=None):
+              if stamp:
+                  return fetch('https://web.archive.org/web/'+stamp+'id_/'+original)
+              meta,_=fetch('https://archive.org/wayback/available?'+urllib.parse.urlencode({'url':original}))
+              snap=json.loads(meta).get('archived_snapshots',{}).get('closest',{})
+              if not snap.get('available'): raise ValueError('no archived capture')
+              url=snap['url'].replace('http://web.archive.org/','https://web.archive.org/',1)
+              return fetch(url)
+          index,_=archive(BASE+'viewforum.php?f=14','20250206125952')
+          p=Probe();p.feed(index)
+          topics={}
+          for href,label in p.links:
+              q=query(href)
+              if 't' in q and q['t'][0].isdigit() and label and not label.isdigit():
+                  topics.setdefault(int(q['t'][0]),label[:180])
+          print('INDEX topic links',len(topics),flush=True)
+          for tid,title in sorted(topics.items()):
+              print('TOPIC',tid,title,flush=True)
+          for tid,stamp in [(195,'20250123194747'),(63,'20241108043847')]:
+              queue=deque([0]);seen=set();ok=set();missing=set();postids=set();counts=0
+              while queue and len(seen)<12:
+                  offset=queue.popleft()
+                  if offset in seen:continue
+                  seen.add(offset)
+                  original=BASE+'viewtopic.php?f=14&t='+str(tid)+('&start='+str(offset) if offset else '')
+                  try:
+                      s,url=archive(original,stamp if offset==0 else None)
+                      p=Probe();p.feed(s)
+                      if not p.posts:raise ValueError('no forum post containers')
+                      ok.add(offset);counts+=p.posts;postids.update(p.postids)
                       offsets=set()
-                      for href in p.links:
-                          q=urllib.parse.parse_qs(urllib.parse.urlsplit(href).query)
-                          if q.get('t')==['195'] and q.get('start'):
-                              if q['start'][0].isdigit(): offsets.add(int(q['start'][0]))
-                      print('HTTP',resp.status,'bytes',len(raw),'posts',p.posts,'links',len(p.links),'forms',p.forms,'topic195_offsets',sorted(offsets),flush=True)
-                      if '/cdx/search/cdx' in url:
-                          import json
-                          rows=json.loads(s)
-                          print('CDX records',len(rows)-1,flush=True)
-                          for row in rows[1:]: print('CDX',row,flush=True)
-                      if 'archive.org/wayback/available' in url:
-                          import json
-                          data=json.loads(s)
-                          snap=data.get('archived_snapshots',{}).get('closest',{})
-                          print('ARCHIVE',snap.get('available'),snap.get('timestamp'),snap.get('status'),snap.get('url'),flush=True)
-              except urllib.error.HTTPError as e: print('HTTP_ERROR',e.code,flush=True)
-              except Exception as e: print('ERROR',type(e).__name__,str(e),flush=True)
+                      for href,label in p.links:
+                          q=query(href)
+                          if q.get('t')==[str(tid)] and q.get('start',[''])[0].isdigit():
+                              offsets.add(int(q['start'][0]))
+                      for n in sorted(offsets-seen):queue.append(n)
+                      title=re.search(r'<title[^>]*>(.*?)</title>',s,re.I|re.S)
+                      print('PAGE',tid,offset,'posts',p.posts,'post_ids',sorted(p.postids),'offsets',sorted(offsets),'url',url,'title',title.group(1).strip()[:180] if title else '',flush=True)
+                      body=' '.join(' '.join(p.text).split())
+                      pages=re.findall(r'(?:Страница|Page)\s+\d+\s+(?:из|of)\s+\d+',body,re.I)
+                      print('PAGE_COUNT_MARKERS',tid,offset,sorted(set(pages)),flush=True)
+                      keywords=['БЦН','ПЦН','ДАД','ДТВ','HSP','RAM','R-Tuner','CTP','0738','0923','sceptic']
+                      print('KEYWORD_HITS',tid,offset,{k:len(re.findall(re.escape(k),body,re.I)) for k in keywords},flush=True)
+                  except Exception as e:
+                      missing.add(offset);print('MISSING',tid,offset,type(e).__name__,str(e),flush=True)
+                  time.sleep(0.7)
+              print('COVERAGE',tid,'retrieved',sorted(ok),'missing',sorted(missing),'unvisited',sorted(set(queue)-seen),'post_containers',counts,'unique_post_ids',len(postids),flush=True)
           PY
