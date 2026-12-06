@@ -149,6 +149,81 @@ jobs:
               }
               return items.ToArray();
             }
+            [DllImport("kernel32.dll",SetLastError=true)] static extern IntPtr OpenProcess(uint access,bool inherit,uint pid);
+            [DllImport("kernel32.dll",SetLastError=true)] static extern bool CloseHandle(IntPtr h);
+            [DllImport("kernel32.dll",SetLastError=true)] static extern bool IsWow64Process(IntPtr h,out bool wow);
+            [DllImport("kernel32.dll",SetLastError=true)] static extern IntPtr VirtualAllocEx(IntPtr h,IntPtr addr,UIntPtr size,uint type,uint prot);
+            [DllImport("kernel32.dll",SetLastError=true)] static extern bool VirtualFreeEx(IntPtr h,IntPtr addr,UIntPtr size,uint type);
+            [DllImport("kernel32.dll",SetLastError=true)] static extern bool WriteProcessMemory(IntPtr h,IntPtr addr,byte[] buf,UIntPtr size,out UIntPtr written);
+            [DllImport("kernel32.dll",SetLastError=true)] static extern bool ReadProcessMemory(IntPtr h,IntPtr addr,byte[] buf,UIntPtr size,out UIntPtr read);
+            [DllImport("user32.dll")] static extern bool IsWindowUnicode(IntPtr h);
+            [DllImport("user32.dll",EntryPoint="SendMessageA")] static extern IntPtr SendMessageAnsi(IntPtr h,uint msg,IntPtr w,IntPtr l);
+            static IntPtr TreeMessage(IntPtr tree,uint msg,IntPtr w,IntPtr l) { return SendMessageAnsi(tree,msg,w,l); }
+            static void Put32(byte[] buf,int offset,uint value) { Array.Copy(BitConverter.GetBytes(value),0,buf,offset,4); }
+            public static string TreeStats(IntPtr tree,uint pid) {
+              uint owner; GetWindowThreadProcessId(tree,out owner);
+              if(owner!=pid)throw new Exception("Tree owner mismatch");
+              int count=TreeMessage(tree,0x1105,IntPtr.Zero,IntPtr.Zero).ToInt32();
+              if(count<1||count>10000)throw new Exception("Unexpected tree count "+count);
+              IntPtr hp=OpenProcess(0x438,false,pid);
+              if(hp==IntPtr.Zero)throw new Exception("OpenProcess failed "+Marshal.GetLastWin32Error());
+              IntPtr mem=IntPtr.Zero;
+              try {
+                bool wow;
+                if(!IsWow64Process(hp,out wow)||!wow)throw new Exception("Expected x86 CTP on x64 host");
+                mem=VirtualAllocEx(hp,IntPtr.Zero,(UIntPtr)4096,0x3000,4);
+                if(mem==IntPtr.Zero)throw new Exception("Tree text scratch allocation failed");
+                long baseAddr=mem.ToInt64();
+                if(baseAddr<0||baseAddr>uint.MaxValue-4096)throw new Exception("Scratch outside x86 address range");
+                IntPtr txt=IntPtr.Add(mem,64);
+                int seen=0,nonempty=0,high=0,question=0,unicodeCyr=0,readFailures=0;
+                bool unicode=IsWindowUnicode(tree);
+                var stack=new System.Collections.Generic.Stack<IntPtr>();
+                var visited=new System.Collections.Generic.HashSet<long>();
+                IntPtr root=TreeMessage(tree,0x110A,IntPtr.Zero,IntPtr.Zero);
+                if(root!=IntPtr.Zero)stack.Push(root);
+                while(stack.Count>0 && seen<count) {
+                  IntPtr node=stack.Pop();
+                  if(node==IntPtr.Zero||!visited.Add(node.ToInt64()))continue;
+                  seen++;
+                  IntPtr sibling=TreeMessage(tree,0x110A,(IntPtr)1,node);
+                  IntPtr child=TreeMessage(tree,0x110A,(IntPtr)4,node);
+                  if(sibling!=IntPtr.Zero)stack.Push(sibling);
+                  if(child!=IntPtr.Zero)stack.Push(child);
+                  var item=new byte[4096];
+                  Put32(item,0,1); // TVIF_TEXT
+                  Put32(item,4,unchecked((uint)node.ToInt64()));
+                  Put32(item,16,unchecked((uint)txt.ToInt64()));
+                  Put32(item,20,1024);
+                  UIntPtr n;
+                  if(!WriteProcessMemory(hp,mem,item,(UIntPtr)item.Length,out n)||n.ToUInt64()!=(ulong)item.Length){readFailures++;continue;}
+                  uint msg=unicode?0x113E:0x110C; // TVM_GETITEMW/A
+                  IntPtr ok=unicode?SendMessage(tree,msg,IntPtr.Zero,mem):TreeMessage(tree,msg,IntPtr.Zero,mem);
+                  if(ok==IntPtr.Zero){readFailures++;continue;}
+                  var raw=new byte[2048];
+                  if(!ReadProcessMemory(hp,txt,raw,(UIntPtr)raw.Length,out n)||n.ToUInt64()!=(ulong)raw.Length){readFailures++;continue;}
+                  int len=0;
+                  if(unicode) {
+                    while(len+1<raw.Length&&(raw[len]!=0||raw[len+1]!=0))len+=2;
+                    string s=Encoding.Unicode.GetString(raw,0,len);
+                    if(s.Length>0)nonempty++;
+                    if(s.IndexOf('?')>=0)question++;
+                    foreach(char ch in s)if(ch>=0x0400&&ch<=0x04ff){unicodeCyr++;break;}
+                  } else {
+                    while(len<raw.Length&&raw[len]!=0)len++;
+                    if(len>0)nonempty++;
+                    bool h=false,q=false;
+                    for(int i=0;i<len;i++){if(raw[i]>=128)h=true;if(raw[i]==63)q=true;}
+                    if(h)high++;
+                    if(q)question++;
+                  }
+                }
+                return String.Format("nodes={0}; visited={1}; nonempty={2}; ansiHighByteLabels={3}; questionMarkLabels={4}; unicodeCyrillicLabels={5}; readFailures={6}; unicode={7}",count,seen,nonempty,high,question,unicodeCyr,readFailures,unicode);
+              } finally {
+                if(mem!=IntPtr.Zero)VirtualFreeEx(hp,mem,UIntPtr.Zero,0x8000);
+                CloseHandle(hp);
+              }
+            }
             public static string[] Inspect(uint pid) {
               var list = new System.Collections.Generic.List<string>();
               EnumWindows((h, unused) => {
@@ -241,9 +316,9 @@ jobs:
                   for($k=0;$k -lt $items.Count;$k++){
                     Write-Host "Map[$k]: $($items[$k])"
                     if($target -eq 'mmk-siemens.bin'){
-                      if($items[$k] -match '(?i)(?:^|[^a-z0-9])(?:I205DO54|do\.j7)(?:$|[^a-z0-9])' -and $items[$k] -notmatch '(?i)RCO'){ $matchesList.Add($k) }
+                      if($items[$k] -ieq 'do'){ $matchesList.Add($k) }
                     } else {
-                      if($items[$k] -match '(?i)j7esa[_ ]v?0[._]4[._]9(?:\.j7)?(?:$|[^a-z0-9])'){ $matchesList.Add($k) }
+                      if($items[$k] -ieq 'j7esa_v0.4.9'){ $matchesList.Add($k) }
                     }
                   }
                   if($matchesList.Count -ne 1){throw 'No uniquely identified matching map; refusing to guess'}
@@ -275,7 +350,14 @@ jobs:
                 }
                 if((Get-FileHash -LiteralPath $bin[0].FullName).Hash -ne $hashBefore){throw 'Original firmware hash changed'}
                 if($treeCount -eq 0){throw 'Calibration tree not confirmed'}
-                Write-Host "PASS: selected map dialog closed and calibration tree visible; input unchanged: $target"
+                $trees=@([CtpWindowProbe]::Children($hwnd,'TTreeView'))
+                if($trees.Count -ne 1){throw 'Expected exactly one native calibration tree'}
+                $stats=[CtpWindowProbe]::TreeStats($trees[0],[uint32]$p.Id)
+                Write-Host "Tree stats ($target): $stats"
+                if($stats -notmatch 'nodes=(\d+); visited=(\d+); nonempty=(\d+);'){throw 'Tree stats parse failed'}
+                if([int]$Matches[1] -ne [int]$Matches[2] -or [int]$Matches[3] -eq 0 -or $stats -notmatch 'readFailures=0;'){throw 'Tree traversal incomplete'}
+                if((Get-FileHash -LiteralPath $bin[0].FullName).Hash -ne $hashBefore){throw 'Original firmware hash changed after tree read'}
+                Write-Host "PASS: selected map and complete tree traversal; input unchanged: $target"
               } catch {
                 $errors.Add("$target : $($_.Exception.Message)")
                 Write-Host "Target failed: $target : $($_.Exception.Message)"
@@ -283,7 +365,7 @@ jobs:
               }
             }
             if($errors.Count -gt 0){throw ($errors -join '; ')}
-            Write-Host 'PASS: both calibration trees found; numerical values not yet extracted'
+            Write-Host 'PASS: both calibration trees traversed; numeric values not yet extracted'
           } finally {
             if ($p -and !$p.HasExited) { Stop-Process -Id $p.Id -Force }
             if ($rule) { Remove-NetFirewallRule -DisplayName $rule -ErrorAction SilentlyContinue }
