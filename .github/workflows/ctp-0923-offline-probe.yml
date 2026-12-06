@@ -66,9 +66,37 @@ jobs:
               try:
                   return subprocess.check_output(args,env=env,stderr=subprocess.DEVNULL,timeout=4).decode('utf-8','replace')
               except (subprocess.SubprocessError,OSError): return ''
+          def report_log(path):
+              data=path.read_bytes()[:32768].decode('utf-8','replace')
+              for line in data.splitlines()[:60]:
+                  print('Diagnostic:',ascii(line)[:500],flush=True)
+          def control(args, name):
+              log=pathlib.Path('/tmp/'+name+'.log')
+              with log.open('wb') as out:
+                  try:
+                      rc=subprocess.run(args,env=env,stdout=out,stderr=out,timeout=70,check=False).returncode
+                  except subprocess.TimeoutExpired: rc='timeout'
+              print('Control',name,'exit:',rc,flush=True)
+              report_log(log)
+              return rc
+          env['WINEDEBUG']='err+all,warn+module'
           try:
-              subprocess.run(['wineboot','-u'],env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=70,check=False)
-              p=subprocess.Popen(['wine',str(exe)],cwd=exe.parent,env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+              print('Wine version:',query(['wine','--version']).strip(),flush=True)
+              boot=control(['wineboot','-u'],'wineboot')
+              cmd=control(['wine','cmd','/c','echo WINE_CONTROL_OK'],'cmd')
+              with open('/tmp/notepad.log','wb') as out:
+                  note=subprocess.Popen(['wine','notepad'],env=env,stdout=out,stderr=out)
+                  time.sleep(8)
+                  note_windows=query(['xdotool','search','--onlyvisible','--name','Notepad'])
+                  print('Notepad GUI control:',bool(note_windows.strip()),flush=True)
+                  if note.poll() is None: note.terminate()
+              control(['wineserver','-k'],'stop-control')
+              if boot!=0 or cmd!=0 or not note_windows.strip():
+                  print('BLOCKED: Wine environment control failed; candidate not executed.',flush=True)
+                  raise SystemExit(2)
+              log=pathlib.Path('/tmp/candidate.log')
+              output=log.open('wb')
+              p=subprocess.Popen(['wine',str(exe)],cwd=exe.parent,env=env,stdout=output,stderr=output)
               observed=set()
               for i in range(25):
                   time.sleep(2)
@@ -85,7 +113,10 @@ jobs:
               print('0738 title marker:',any('0738' in t for t in observed),flush=True)
               print('CTP title marker:',any('chiptuning' in t.lower() for t in observed),flush=True)
               print('Process exit code:',p.poll(),flush=True)
+              output.close()
+              report_log(log)
               print('Smoke observation only; map compatibility not tested.',flush=True)
+              if not observed: raise SystemExit(3)
           finally:
               subprocess.run(['wineserver','-k'],env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=10,check=False)
               xvfb.terminate()
@@ -95,4 +126,4 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          timeout 160s docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges --pids-limit 180 --memory 2g --cpus 2 --user 10001:10001 --tmpfs /tmp:rw,nosuid,nodev,size=128m,mode=1777 --tmpfs /home/probe:rw,nosuid,nodev,size=1g,uid=10001,gid=10001,mode=0700 --mount "type=bind,source=$RUNNER_TEMP/ctp-smoke-build/candidate.zip,target=/input.zip,readonly" ctp-offline-probe:local
+          timeout 260s docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges --pids-limit 180 --memory 2g --cpus 2 --user 10001:10001 --tmpfs /tmp:rw,nosuid,nodev,size=128m,mode=1777 --tmpfs /home/probe:rw,nosuid,nodev,size=1g,uid=10001,gid=10001,mode=0700 --mount "type=bind,source=$RUNNER_TEMP/ctp-smoke-build/candidate.zip,target=/input.zip,readonly" ctp-offline-probe:local
