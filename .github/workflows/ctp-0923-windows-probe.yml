@@ -73,6 +73,35 @@ jobs:
             }
           }
           '@
+          # Independent x86 GUI control on the same runner, using our own source.
+          $controlSource = Join-Path $root 'control.cs'
+          $controlExe = Join-Path $root 'control.exe'
+          @'
+          using System;
+          using System.Windows.Forms;
+          public class ControlApp {
+            [STAThread] public static void Main() {
+              Application.Run(new Form { Text = "CTP_X86_CONTROL", Width = 300, Height = 150 });
+            }
+          }
+          '@ | Set-Content -LiteralPath $controlSource -Encoding UTF8
+          $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework\v4.0.30319\csc.exe'
+          & $csc /nologo /target:winexe /platform:x86 "/out:$controlExe" /reference:System.Windows.Forms.dll /reference:System.Drawing.dll $controlSource
+          if ($LASTEXITCODE -ne 0) { throw 'Control compilation failed' }
+          $control = Start-Process -FilePath $controlExe -PassThru
+          try {
+            $ok = $false
+            for ($n=0; $n -lt 15; $n++) {
+              Start-Sleep -Milliseconds 500
+              $control.Refresh()
+              if ($control.HasExited) { break }
+              if (@([ProbeWindows]::Read([uint32]$control.Id) | Where-Object { $_ -match 'CTP_X86_CONTROL' }).Count -gt 0) { $ok = $true; break }
+            }
+            Write-Host "Independent x86 GUI control: $ok"
+            if (!$ok) { throw 'Control GUI failed; candidate not executed' }
+          } finally {
+            if (!$control.HasExited) { Stop-Process -Id $control.Id -Force }
+          }
           # Block outbound access for archive executables; not a full sandbox.
           $rules = @()
           $p = $null
@@ -92,6 +121,7 @@ jobs:
               $val = [Environment]::GetEnvironmentVariable($name)
               if ($val) { $si.EnvironmentVariables[$name] = $val }
             }
+            $started = Get-Date
             $p = [Diagnostics.Process]::Start($si)
             $seen = New-Object 'System.Collections.Generic.HashSet[string]'
             for ($i=0; $i -lt 30; $i++) {
@@ -107,7 +137,24 @@ jobs:
             }
             Write-Host "0923 title marker: $(@($seen | Where-Object { $_ -match '0923' }).Count -gt 0)"
             Write-Host "0738 title marker: $(@($seen | Where-Object { $_ -match '0738' }).Count -gt 0)"
-            if ($p.HasExited) { Write-Host "Process exit code: $($p.ExitCode)" }
+            if ($p.HasExited) {
+              $status = [BitConverter]::ToUInt32([BitConverter]::GetBytes([int]$p.ExitCode),0)
+              Write-Host ('Process NTSTATUS: 0x{0:X8}' -f $status)
+              Start-Sleep -Seconds 4
+              $events = @(Get-WinEvent -FilterHashtable @{LogName='Application';Id=1000;StartTime=$started} -ErrorAction SilentlyContinue | Select-Object -First 30)
+              $found = $false
+              foreach ($event in $events) {
+                $xml = [xml]$event.ToXml()
+                $d = @{}
+                foreach ($node in $xml.Event.EventData.Data) { if ($node.Name) { $d[[string]$node.Name] = [string]$node.'#text' } }
+                if ($d['AppName'] -ne $exe.Name) { continue }
+                $found = $true
+                foreach ($key in @('AppName','AppVersion','ModuleName','ModuleVersion','ExceptionCode','FaultingOffset')) {
+                  if ($d.ContainsKey($key)) { Write-Host ('Crash '+$key+': '+($d[$key] -replace '[\x00-\x1f\x7f]','?')) }
+                }
+              }
+              Write-Host "Matching crash event found: $found"
+            }
             if ($seen.Count -eq 0) { throw 'No visible window observed' }
             Write-Host 'GUI observation only; licensing, safety and map compatibility not established.'
           } finally {
