@@ -1,0 +1,67 @@
+name: CTP 3.21 launch
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  launch:
+    runs-on: windows-latest
+    timeout-minutes: 8
+    steps:
+      - name: Decrypt and launch CTP (read-only probe)
+        shell: pwsh
+        env:
+          CTP_BUNDLE_KEY: ${{ secrets.CTP_BUNDLE_KEY }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ([string]::IsNullOrWhiteSpace($env:CTP_BUNDLE_KEY)) { throw 'CTP_BUNDLE_KEY secret is missing' }
+          $root = Join-Path $env:RUNNER_TEMP 'ctp-isolated'
+          New-Item -ItemType Directory -Path $root | Out-Null
+          $p = $null
+          $rule = $null
+          try {
+            $encrypted = Join-Path $root 'input.enc'
+            Invoke-WebRequest -Uri 'https://github.com/gaz876/janvar72-lab/releases/download/ctp-input-v1/ctp-input-v1.enc' -OutFile $encrypted
+            if ((Get-FileHash $encrypted -Algorithm SHA256).Hash -ne '2076368747645e776ca661dc73011544fff1340f02536425a6e756d604fc4b98') { throw 'Encrypted bundle SHA256 mismatch' }
+            $key = [Convert]::FromBase64String($env:CTP_BUNDLE_KEY)
+            Remove-Item Env:CTP_BUNDLE_KEY
+            $data = [IO.File]::ReadAllBytes($encrypted)
+            $nonce = [byte[]]::new(12)
+            $tag = [byte[]]::new(16)
+            $cipher = [byte[]]::new($data.Length-28)
+            $plain = [byte[]]::new($cipher.Length)
+            [Buffer]::BlockCopy($data,0,$nonce,0,12)
+            [Buffer]::BlockCopy($data,12,$cipher,0,$cipher.Length)
+            [Buffer]::BlockCopy($data,$data.Length-16,$tag,0,16)
+            $aes = [Security.Cryptography.AesGcm]::new($key,16)
+            try { $aes.Decrypt($nonce,$cipher,$tag,$plain) } finally { $aes.Dispose(); [Array]::Clear($key,0,$key.Length) }
+            $zip = Join-Path $root 'payload.zip'
+            [IO.File]::WriteAllBytes($zip,$plain)
+            [Array]::Clear($plain,0,$plain.Length)
+            Expand-Archive -LiteralPath $zip -DestinationPath $root
+            Expand-Archive -LiteralPath (Join-Path $root 'ctp321-full.zip') -DestinationPath $root
+            $app = Join-Path $root 'ctp321-full'
+            $exe = Join-Path $app 'ctp321.exe'
+            if (!(Test-Path -LiteralPath $exe)) { throw 'CTP executable missing' }
+            Copy-Item -LiteralPath (Join-Path $root 'inputs/j7esa_v0.4.9.j7') -Destination $app
+            $rule = 'Janvar72 CTP outbound block'
+            New-NetFirewallRule -DisplayName $rule -Direction Outbound -Program $exe -Action Block | Out-Null
+            $p = Start-Process -FilePath $exe -WorkingDirectory $app -PassThru
+            for ($i=0; $i -lt 40; $i++) {
+              Start-Sleep -Milliseconds 500
+              $p.Refresh()
+              if ($p.HasExited) { throw "CTP exited: $($p.ExitCode)" }
+              if ($p.MainWindowHandle -ne 0) { break }
+            }
+            if ($p.MainWindowHandle -eq 0) { throw 'CTP process has no main window' }
+            Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
+            $a = [System.Windows.Automation.AutomationElement]::FromHandle($p.MainWindowHandle)
+            Write-Host "CTP PID: $($p.Id); HWND: $($p.MainWindowHandle)"
+            Write-Host "UIA window class: $($a.Current.ClassName)"
+            Write-Host "Window title: $($p.MainWindowTitle)"
+            Write-Host 'PASS: CTP process and GUI detected; firmware opening not tested'
+          } finally {
+            if ($p -and !$p.HasExited) { Stop-Process -Id $p.Id -Force }
+            if ($rule) { Remove-NetFirewallRule -DisplayName $rule -ErrorAction SilentlyContinue }
+            Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
+          }
