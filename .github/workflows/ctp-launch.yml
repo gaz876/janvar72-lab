@@ -328,10 +328,16 @@ jobs:
             Write-Host 'PASS: visible-window inspection completed'
             Add-Type -AssemblyName System.Windows.Forms
             Write-Host "Windows ANSI code page: $([CtpWindowProbe]::GetACP())"
+            $vi=[Diagnostics.FileVersionInfo]::GetVersionInfo($exe)
+            Write-Host "CTP FileVersion: $($vi.FileVersion); ProductVersion: $($vi.ProductVersion)"
+            foreach($name in @('do.j7','j7esa_v0.4.9.j7')){
+              $mapPath=Join-Path $app $name
+              $bytes=[IO.File]::ReadAllBytes($mapPath)
+              Write-Host "Map metadata: $name; bytes=$($bytes.Length); header=$([BitConverter]::ToString($bytes,0,6)); SHA256=$((Get-FileHash -LiteralPath $mapPath).Hash)"
+            }
             $targets = @(
-              @{file='mmk-siemens.bin';probe='startup-timing'},
-              @{file='j7esa_v0.4.9_ram.bin';probe='startup-timing'},
-              @{file='j7esa_v0.4.9_ram.bin';probe='iat-curve'}
+              @{file='mmk-siemens.bin';probe='injector-static'},
+              @{file='j7esa_v0.4.9_ram.bin';probe='injector-static'}
             )
             $errors = [System.Collections.Generic.List[string]]::new()
             foreach ($spec in $targets) {
@@ -446,6 +452,9 @@ jobs:
                 } elseif($probe -eq 'iat-curve'){
                   $candidates=@($entries|Where-Object {$_.Leaf -and $_.Text -match '(?i)тариров' -and $_.Text -match '(?i)дтв|температур.*воздух'})
                   $exact=@($candidates|Where-Object {$_.Text.Trim() -ieq 'Тарировка ДТВ'})
+                } elseif($probe -eq 'injector-static'){
+                  $candidates=@($entries|Where-Object {$_.Leaf -and $_.Text -match '(?i)статич|статика' -and $_.Text -match '(?i)форсун'})
+                  $exact=@($candidates|Where-Object {$_.Text.Trim() -match '(?i)^статическая производительность форсунок$'})
                 } else {throw 'Unknown probe'}
                 Write-Host "Calibration candidate count ($probe): $($candidates.Count)"
                 if($exact.Count -eq 1){$chosen=$exact[0]}
@@ -455,6 +464,17 @@ jobs:
                 if(![CtpWindowProbe]::SelectTreeItem($trees[0],$chosen.Handle)){throw 'Calibration tree item selection failed'}
                 Write-Host 'PASS: tree caret confirmed'
                 Start-Sleep -Milliseconds 400
+                if($probe -eq 'injector-static'){
+                  $classes=@([CtpWindowProbe]::ChildClasses($hwnd))
+                  Write-Host "Scalar probe child classes: $($classes -join ', ')"
+                  $after=@([CtpWindowProbe]::Inspect([uint32]$p.Id))
+                  foreach($line in $after){if($line -match 'visible=True class=([^ ]+)'){Write-Host "Scalar probe top-level class: $($Matches[1])"}}
+                  $modal=@([CtpWindowProbe]::ModalDiagnostics([uint32]$p.Id))
+                  if($modal.Count -gt 0){throw 'Modal present after scalar selection'}
+                  if((Get-FileHash -LiteralPath $bin[0].FullName).Hash -ne $hashBefore){throw 'Original firmware hash changed after scalar probe'}
+                  Write-Host 'PASS: scalar leaf selected without blocking modal; editor and value not yet verified'
+                  continue
+                }
                 $classes=@([CtpWindowProbe]::ChildClasses($hwnd))
                 if($classes -notcontains 'TEditChart'){
                   Write-Host 'Requesting calibration editor with Enter'
@@ -489,7 +509,7 @@ jobs:
               }
             }
             if($errors.Count -gt 0){throw ($errors -join '; ')}
-            Write-Host 'PASS: all calibration chart probes completed; numeric values not yet extracted'
+            Write-Host 'PASS: all scalar selection probes completed; numeric values not yet extracted'
           } finally {
             if ($p -and !$p.HasExited) { Stop-Process -Id $p.Id -Force }
             if ($rule) { Remove-NetFirewallRule -DisplayName $rule -ErrorAction SilentlyContinue }
