@@ -28,17 +28,15 @@ jobs:
                   if tag=='a' and 'href' in a: self.links.append(a['href'])
                   if 'postbody' in a.get('class','').split(): self.posts+=1
                   if tag=='form': self.forms+=1
-          for host in ['ecusystems.ru','www.ecusystems.ru']:
-              try: print('DNS',host,sorted({x[4][0] for x in socket.getaddrinfo(host,443,type=socket.SOCK_STREAM)}),flush=True)
-              except Exception as e: print('DNS',host,type(e).__name__,str(e),flush=True)
+          base='http://www.ecusystems.ru/forum/viewtopic.php?f=14&t=195'
           urls=[
-              'https://ecusystems.ru/forum/',
-              'https://www.ecusystems.ru/forum/',
-              'http://www.ecusystems.ru/forum/',
-              'https://www.ecusystems.ru/forum/viewforum.php?f=14',
-              'https://www.ecusystems.ru/forum/viewtopic.php?f=14&t=195',
-              'https://www.ecusystems.ru/forum/viewtopic.php?f=14&t=195&start=10',
-              'https://archive.org/wayback/available?'+urllib.parse.urlencode({'url':'www.ecusystems.ru/forum/viewtopic.php?f=14&t=195'})
+              'https://web.archive.org/web/20250123194747id_/'+base,
+              'https://web.archive.org/web/20250123194747/'+base,
+              'https://web.archive.org/cdx/search/cdx?'+urllib.parse.urlencode({'url':'www.ecusystems.ru/forum/viewtopic.php?*','filter':'original:.*[?&]t=195([&].*)?$','output':'json','fl':'timestamp,original,statuscode','collapse':'urlkey','limit':100}),
+              'https://archive.org/wayback/available?'+urllib.parse.urlencode({'url':'www.ecusystems.ru/forum/viewtopic.php?f=14&t=195&start=10'}),
+              'https://archive.org/wayback/available?'+urllib.parse.urlencode({'url':'www.ecusystems.ru/forum/viewtopic.php?f=14&t=195&start=20'}),
+              'https://archive.org/wayback/available?'+urllib.parse.urlencode({'url':'www.ecusystems.ru/forum/viewtopic.php?f=14&t=63'}),
+              'https://archive.org/wayback/available?'+urllib.parse.urlencode({'url':'www.ecusystems.ru/forum/viewforum.php?f=14'})
           ]
           for url in urls:
               print('PROBE',url,flush=True)
@@ -49,17 +47,23 @@ jobs:
                       s=raw.decode(resp.headers.get_content_charset() or 'utf-8',errors='replace')
                       p=Probe()
                       p.feed(s)
+                      print('FINAL_URL',resp.geturl(),'TITLE',re.sub(r'\s+',' ',re.search(r'<title[^>]*>(.*?)</title>',s,re.I|re.S).group(1))[:200] if re.search(r'<title[^>]*>(.*?)</title>',s,re.I|re.S) else '',flush=True)
                       offsets=set()
                       for href in p.links:
                           q=urllib.parse.parse_qs(urllib.parse.urlsplit(href).query)
                           if q.get('t')==['195'] and q.get('start'):
                               if q['start'][0].isdigit(): offsets.add(int(q['start'][0]))
                       print('HTTP',resp.status,'bytes',len(raw),'posts',p.posts,'links',len(p.links),'forms',p.forms,'topic195_offsets',sorted(offsets),flush=True)
+                      if '/cdx/search/cdx' in url:
+                          import json
+                          rows=json.loads(s)
+                          print('CDX records',len(rows)-1,flush=True)
+                          for row in rows[1:]: print('CDX',row,flush=True)
                       if 'archive.org/wayback/available' in url:
                           import json
                           data=json.loads(s)
                           snap=data.get('archived_snapshots',{}).get('closest',{})
-                          print('ARCHIVE',snap.get('available'),snap.get('timestamp'),snap.get('status'),flush=True)
+                          print('ARCHIVE',snap.get('available'),snap.get('timestamp'),snap.get('status'),snap.get('url'),flush=True)
               except urllib.error.HTTPError as e: print('HTTP_ERROR',e.code,flush=True)
               except Exception as e: print('ERROR',type(e).__name__,str(e),flush=True)
           PY
