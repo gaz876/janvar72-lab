@@ -167,11 +167,24 @@ jobs:
               public bool Leaf {get;set;}
             }
             public static readonly System.Collections.Generic.List<TreeEntry> Entries = new System.Collections.Generic.List<TreeEntry>();
+            [DllImport("user32.dll",EntryPoint="SendMessageTimeoutA",SetLastError=true)]
+            static extern IntPtr SendMessageTimeout(IntPtr h,uint msg,IntPtr w,IntPtr l,uint flags,uint timeout,out UIntPtr result);
+            static IntPtr BoundedMessage(IntPtr h,uint msg,IntPtr w,IntPtr l,string stage) {
+              UIntPtr result;
+              if(SendMessageTimeout(h,msg,w,l,0x23,4000,out result)==IntPtr.Zero)
+                throw new TimeoutException(stage+" failed or timed out; Win32="+Marshal.GetLastWin32Error());
+              return new IntPtr(unchecked((long)result.ToUInt64()));
+            }
             public static bool SelectTreeItem(IntPtr tree,long item) {
               var node=new IntPtr(item);
-              TreeMessage(tree,0x1114,IntPtr.Zero,node);
-              TreeMessage(tree,0x110B,(IntPtr)9,node);
-              return TreeMessage(tree,0x110A,(IntPtr)9,IntPtr.Zero)==node;
+              BoundedMessage(tree,0x1114,IntPtr.Zero,node,"EnsureVisible");
+              BoundedMessage(tree,0x110B,(IntPtr)9,node,"SelectItem");
+              return BoundedMessage(tree,0x110A,(IntPtr)9,IntPtr.Zero,"GetCaret")==node;
+            }
+            public static string[] ChildClasses(IntPtr parent) {
+              var list=new System.Collections.Generic.List<string>();
+              EnumChildWindows(parent,(h,u)=>{if(IsWindowVisible(h)) list.Add(ClassOf(h));return true;},IntPtr.Zero);
+              return list.ToArray();
             }
             public static string TreeStats(IntPtr tree,uint pid) {
               Entries.Clear();
@@ -383,32 +396,38 @@ jobs:
                 if($exact.Count -eq 1){$chosen=$exact[0]}
                 elseif($candidates.Count -eq 1){$chosen=$candidates[0]}
                 else {throw 'Startup timing leaf not uniquely identified'}
+                Write-Host "Selecting startup timing leaf: $target"
                 if(![CtpWindowProbe]::SelectTreeItem($trees[0],$chosen.Handle)){throw 'Calibration tree item selection failed'}
+                Write-Host 'PASS: tree caret confirmed'
                 Start-Sleep -Milliseconds 400
-                $null=[CtpWindowProbe]::PostMessage($trees[0],0x100,[IntPtr]13,[IntPtr]::Zero)
-                $null=[CtpWindowProbe]::PostMessage($trees[0],0x101,[IntPtr]13,[IntPtr]::Zero)
-                Start-Sleep -Seconds 2
-                $rootUia=[System.Windows.Automation.AutomationElement]::RootElement
-                $forms=$rootUia.FindAll([System.Windows.Automation.TreeScope]::Children,$condition)
-                foreach($form in $forms){
-                  $all=$form.FindAll([System.Windows.Automation.TreeScope]::Descendants,[System.Windows.Automation.Condition]::TrueCondition)
-                  Write-Host "Calibration form class: $($form.Current.ClassName); controls=$($all.Count)"
-                  for($i=0;$i -lt [Math]::Min(120,$all.Count);$i++){
-                    $n=$all[$i]
-                    Write-Host "Control class: $($n.Current.ClassName); type=$($n.Current.ControlType.ProgrammaticName)"
-                  }
+                $classes=@([CtpWindowProbe]::ChildClasses($hwnd))
+                if($classes -notcontains 'TEditChart'){
+                  Write-Host 'Requesting calibration editor with Enter'
+                  $null=[CtpWindowProbe]::PostMessage($trees[0],0x100,[IntPtr]13,[IntPtr]::Zero)
+                  $null=[CtpWindowProbe]::PostMessage($trees[0],0x101,[IntPtr]13,[IntPtr]::Zero)
                 }
+                $chartFound=$false
+                for($i=0;$i -lt 20;$i++){
+                  Start-Sleep -Milliseconds 500
+                  if($p.HasExited){throw "CTP exited: $($p.ExitCode)"}
+                  $classes=@([CtpWindowProbe]::ChildClasses($hwnd))
+                  if($classes -contains 'TEditChart'){$chartFound=$true;break}
+                }
+                Write-Host "Visible child classes: $($classes -join ', ')"
+                $after=@([CtpWindowProbe]::Inspect([uint32]$p.Id))
+                foreach($line in $after){if($line -match 'visible=True class=([^ ]+)'){Write-Host "Visible top-level class: $($Matches[1])"}}
+                if(!$chartFound){throw 'Startup timing chart not confirmed within 10 seconds'}
                 if((Get-FileHash -LiteralPath $bin[0].FullName).Hash -ne $hashBefore){throw 'Original firmware hash changed after UI probe'}
-                Write-Host 'PASS: startup timing leaf selected and interface inspected; values not extracted'
+                Write-Host 'PASS: startup timing chart confirmed; values not extracted'
 
               } catch {
                 $errors.Add("$target : $($_.Exception.Message)")
                 Write-Host "Target failed: $target : $($_.Exception.Message)"
-                if($p -and !$p.HasExited){[CtpWindowProbe]::Inspect([uint32]$p.Id)|ForEach-Object{Write-Host $_}}
+                if($p -and !$p.HasExited){[CtpWindowProbe]::Inspect([uint32]$p.Id)|ForEach-Object{if($_ -match 'visible=True class=([^ ]+)'){Write-Host "Failure window class: $($Matches[1])"}}}
               }
             }
             if($errors.Count -gt 0){throw ($errors -join '; ')}
-            Write-Host 'PASS: both startup timing UI probes completed; numeric values not yet extracted'
+            Write-Host 'PASS: both startup timing charts confirmed; numeric values not yet extracted'
           } finally {
             if ($p -and !$p.HasExited) { Stop-Process -Id $p.Id -Force }
             if ($rule) { Remove-NetFirewallRule -DisplayName $rule -ErrorAction SilentlyContinue }
