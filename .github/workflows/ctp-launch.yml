@@ -197,7 +197,7 @@ jobs:
                   Put32(item,20,1024);
                   UIntPtr n;
                   if(!WriteProcessMemory(hp,mem,item,(UIntPtr)item.Length,out n)||n.ToUInt64()!=(ulong)item.Length){readFailures++;continue;}
-                  uint msg=unicode?0x113E:0x110C; // TVM_GETITEMW/A
+                  uint msg=unicode?0x113Eu:0x110Cu; // TVM_GETITEMW/A
                   IntPtr ok=unicode?SendMessage(tree,msg,IntPtr.Zero,mem):TreeMessage(tree,msg,IntPtr.Zero,mem);
                   if(ok==IntPtr.Zero){readFailures++;continue;}
                   var raw=new byte[2048];
