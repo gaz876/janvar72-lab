@@ -1,0 +1,116 @@
+name: CTP candidate Windows GUI probe
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/ctp-0923-windows-probe.yml']
+  workflow_dispatch:
+permissions: {}
+jobs:
+  probe:
+    runs-on: windows-latest
+    timeout-minutes: 7
+    steps:
+      - name: Fetch and inspect pinned public archive
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:RUNNER_TEMP 'ctp-candidate'
+          New-Item -ItemType Directory -Path $root | Out-Null
+          $zip = Join-Path $root 'input.zip'
+          Invoke-WebRequest -Uri 'https://github.com/gaz876/janvar72-lab/releases/download/ctp-0923/CTP-3_21_FULL_0923.zip' -OutFile $zip
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne '8d7a14c7f421d76c683ebf2f5787c16d9f5dbdc154dec30e0ff78f4f103c865e') { throw 'Archive hash mismatch' }
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $z = [IO.Compression.ZipFile]::OpenRead($zip)
+          try {
+            if ($z.Entries.Count -gt 1000) { throw 'Unexpected entry count' }
+            $total = 0L
+            foreach ($entry in $z.Entries) {
+              $total += $entry.Length
+              $name = $entry.FullName.Replace('\','/')
+              if ($name.StartsWith('/') -or $name.Contains(':') -or ($name.Split('/') -contains '..')) { throw 'Unsafe ZIP path' }
+              if ((($entry.ExternalAttributes -shr 16) -band 0xF000) -eq 0xA000) { throw 'Symbolic link in archive' }
+              if ($total -gt 100000000) { throw 'Archive exceeds size limit' }
+            }
+          } finally { $z.Dispose() }
+          $app = Join-Path $root 'app'
+          Expand-Archive -LiteralPath $zip -DestinationPath $app
+          Get-ChildItem -LiteralPath $app -Recurse -File -Filter '*.key' | Remove-Item -Force
+          $matches = @(Get-ChildItem -LiteralPath $app -Recurse -File -Filter 'ctp.exe')
+          if ($matches.Count -ne 1) { throw 'Unexpected CTP executable count' }
+          $exe = $matches[0]
+          if ((Get-FileHash $exe.FullName -Algorithm SHA256).Hash -ne '8ecb0344513b1f696e7f6f8d75e7a5ea3bb4e5ddae5e3a898a7e7920ed7b6b59') { throw 'EXE hash mismatch' }
+          Write-Host "Version metadata: $($exe.VersionInfo.FileVersion) / $($exe.VersionInfo.ProductVersion)"
+          Write-Host "Authenticode status: $((Get-AuthenticodeSignature -LiteralPath $exe.FullName).Status)"
+          Write-Host "Archive and EXE verified. No license keys imported; no project inputs."
+      - name: Observe Windows GUI with minimal privileges and bounded runtime
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:RUNNER_TEMP 'ctp-candidate'
+          $exe = @(Get-ChildItem -LiteralPath (Join-Path $root 'app') -Recurse -File -Filter 'ctp.exe')[0]
+          if ((Get-FileHash $exe.FullName -Algorithm SHA256).Hash -ne '8ecb0344513b1f696e7f6f8d75e7a5ea3bb4e5ddae5e3a898a7e7920ed7b6b59') { throw 'EXE hash mismatch' }
+          Add-Type -TypeDefinition @'
+          using System;
+          using System.Text;
+          using System.Collections.Generic;
+          using System.Runtime.InteropServices;
+          public static class ProbeWindows {
+            public delegate bool Callback(IntPtr h, IntPtr u);
+            [DllImport("user32.dll")] static extern bool EnumWindows(Callback f,IntPtr u);
+            [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+            [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h,out uint p);
+            [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern int GetWindowText(IntPtr h,StringBuilder s,int n);
+            [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern int GetClassName(IntPtr h,StringBuilder s,int n);
+            public static string[] Read(uint pid) {
+              var list=new List<string>();
+              EnumWindows((h,u)=> {
+                uint p; GetWindowThreadProcessId(h,out p);
+                if(p!=pid || !IsWindowVisible(h)) return true;
+                var s=new StringBuilder(512); var c=new StringBuilder(128);
+                GetWindowText(h,s,s.Capacity); GetClassName(h,c,c.Capacity);
+                list.Add(c.ToString()+" | "+s.ToString()); return true;
+              },IntPtr.Zero); return list.ToArray();
+            }
+          }
+          '@
+          # Block outbound access for archive executables; not a full sandbox.
+          $rules = @()
+          $p = $null
+          try {
+            foreach ($file in Get-ChildItem -LiteralPath (Join-Path $root 'app') -Recurse -File -Filter '*.exe') {
+              $name = 'CTP-probe-' + [guid]::NewGuid().ToString()
+              New-NetFirewallRule -Name $name -DisplayName $name -Direction Outbound -Program $file.FullName -Action Block | Out-Null
+              $rules += $name
+            }
+            $si = New-Object Diagnostics.ProcessStartInfo
+            $si.FileName = $exe.FullName
+            $si.WorkingDirectory = $exe.DirectoryName
+            $si.UseShellExecute = $false
+            # Explicit allowlist for child environment; no action tokens.
+            $si.EnvironmentVariables.Clear()
+            foreach ($name in @('SystemRoot','WINDIR','SystemDrive','COMSPEC','PATH','PATHEXT','TEMP','TMP','USERPROFILE','APPDATA','LOCALAPPDATA','HOMEDRIVE','HOMEPATH','USERNAME','OS','PROCESSOR_ARCHITECTURE','ProgramFiles','ProgramFiles(x86)','ProgramData')) {
+              $val = [Environment]::GetEnvironmentVariable($name)
+              if ($val) { $si.EnvironmentVariables[$name] = $val }
+            }
+            $p = [Diagnostics.Process]::Start($si)
+            $seen = New-Object 'System.Collections.Generic.HashSet[string]'
+            for ($i=0; $i -lt 30; $i++) {
+              Start-Sleep -Seconds 1
+              $p.Refresh()
+              foreach ($line in [ProbeWindows]::Read([uint32]$p.Id)) { [void]$seen.Add($line) }
+              if ($p.HasExited) { break }
+            }
+            Write-Host "Visible windows: $($seen.Count)"
+            foreach ($line in $seen) {
+              $safe = $line -replace '[\x00-\x1f\x7f]','?'
+              Write-Host ('Window: ' + $safe)
+            }
+            Write-Host "0923 title marker: $(@($seen | Where-Object { $_ -match '0923' }).Count -gt 0)"
+            Write-Host "0738 title marker: $(@($seen | Where-Object { $_ -match '0738' }).Count -gt 0)"
+            if ($p.HasExited) { Write-Host "Process exit code: $($p.ExitCode)" }
+            if ($seen.Count -eq 0) { throw 'No visible window observed' }
+            Write-Host 'GUI observation only; licensing, safety and map compatibility not established.'
+          } finally {
+            if ($p -and !$p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
+            foreach ($rule in $rules) { Remove-NetFirewallRule -Name $rule -ErrorAction SilentlyContinue }
+          }
