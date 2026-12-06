@@ -1,0 +1,44 @@
+name: CTP 0923 static archive check
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/ctp-0923-static-check.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Fetch pinned release and inspect without execution
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release download ctp-0923 --repo "$GITHUB_REPOSITORY" --pattern 'CTP-3_21_FULL_0923.zip' --output /tmp/ctp.zip
+          echo '8d7a14c7f421d76c683ebf2f5787c16d9f5dbdc154dec30e0ff78f4f103c865e  /tmp/ctp.zip' | sha256sum -c
+          python3 - <<'PY'
+          import zipfile, struct, hashlib, re
+          from pathlib import PurePosixPath
+          with zipfile.ZipFile('/tmp/ctp.zip') as z:
+              members = z.infolist()
+              print('entries:', len(members), 'encrypted:', sum(bool(i.flag_bits & 1) for i in members))
+              print('total uncompressed bytes:', sum(i.file_size for i in members))
+              print('unsafe paths:', sum(i.filename.startswith(('/', '\\')) or '..' in i.filename.replace('\\','/').split('/') or bool(re.match(r'^[A-Za-z]:',i.filename)) for i in members))
+              print('nested archives:', sum(i.filename.lower().endswith(('.zip','.rar','.7z')) for i in members))
+              exes = [i for i in members if i.filename.replace('\\','/').split('/')[-1].lower() == 'ctp.exe']
+              print('CTP.EXE candidates:', len(exes))
+              for n,i in enumerate(exes,1):
+                  print('candidate',n,'size',i.file_size,'encrypted',bool(i.flag_bits&1))
+                  if i.flag_bits&1 or i.file_size > 32*1024*1024: continue
+                  b=z.read(i)
+                  print('sha256:',hashlib.sha256(b).hexdigest())
+                  pe=struct.unpack_from('<I',b,60)[0] if len(b)>=64 and b[:2]==b'MZ' else -1
+                  valid=pe>=0 and pe+24<=len(b) and b[pe:pe+4]==b'PE\x00\x00'
+                  print('PE signature:',valid,'machine:',hex(struct.unpack_from('<H',b,pe+4)[0]) if valid else 'unknown')
+                  for s in ('0923','0738','3.21'):
+                      print('literal',s,'ASCII',b.count(s.encode()),'UTF16LE',b.count(s.encode('utf-16le')))
+                  print('matches expected size 505856:',len(b)==505856)
+          PY
