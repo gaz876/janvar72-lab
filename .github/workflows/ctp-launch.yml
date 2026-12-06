@@ -19,6 +19,7 @@ jobs:
           CTP_BUNDLE_KEY: ${{ secrets.CTP_BUNDLE_KEY }}
         run: |
           $ErrorActionPreference = 'Stop'
+          [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
           if ([string]::IsNullOrWhiteSpace($env:CTP_BUNDLE_KEY)) { throw 'CTP_BUNDLE_KEY secret is missing' }
           $root = Join-Path $env:RUNNER_TEMP 'ctp-isolated'
           New-Item -ItemType Directory -Path $root | Out-Null
@@ -184,19 +185,16 @@ jobs:
               Write-Host "Open dialog: $dialog"
               $null = $dialog -match 'HWND=(\d+)'
               $dh = [IntPtr][long]$Matches[1]
-              $da = [System.Windows.Automation.AutomationElement]::FromHandle($dh)
-              $edits = $da.FindAll([System.Windows.Automation.TreeScope]::Descendants,[System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::ControlTypeProperty,[System.Windows.Automation.ControlType]::Edit))
-              $edit = $null
-              foreach($e in $edits) {
-                Write-Host "Dialog edit id=$($e.Current.AutomationId); name=$($e.Current.Name)"
-                if ($e.Current.AutomationId -eq '1148' -or $e.Current.Name -match 'File name|Имя файла') { $edit=$e; break }
-              }
-              if(!$edit -and $edits.Count -eq 1) { $edit=$edits[0] }
-              if(!$edit) { throw 'Cannot identify file name field' }
-              $vp = $edit.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern)
-              $vp.SetValue($bin[0].FullName)
-              if($vp.Current.Value -ne $bin[0].FullName) { throw 'File name field verification failed' }
-              if(![CtpWindowProbe]::PostMessage($dh,0x111,[IntPtr]1,[IntPtr]::Zero)) { throw 'Cannot submit file-open dialog' }
+              $null = [CtpWindowProbe]::SetForegroundWindow($dh)
+              Start-Sleep -Milliseconds 400
+              if ([CtpWindowProbe]::GetForegroundWindow() -ne $dh) { throw 'Cannot focus file-open dialog' }
+              [System.Windows.Forms.SendKeys]::SendWait('%n')
+              [System.Windows.Forms.SendKeys]::SendWait('^a')
+              [System.Windows.Forms.Clipboard]::SetText($bin[0].FullName)
+              [System.Windows.Forms.SendKeys]::SendWait('^v')
+              Start-Sleep -Milliseconds 300
+              [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
+              [System.Windows.Forms.Clipboard]::Clear()
               Start-Sleep -Seconds 3
               $after = @([CtpWindowProbe]::Inspect([uint32]$p.Id))
               $after | ForEach-Object { Write-Host "After open: $_" }
