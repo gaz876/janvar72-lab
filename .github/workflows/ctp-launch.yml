@@ -1,6 +1,11 @@
 name: CTP 3.21 launch
 on:
   workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - '.github/workflows/ctp-launch.yml'
 permissions:
   contents: read
 jobs:
